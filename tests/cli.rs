@@ -547,3 +547,85 @@ fn parses_import_command() {
         other => panic!("unexpected command: {other:?}"),
     }
 }
+
+#[test]
+fn update_and_redact_work_end_to_end() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let output = cairn(
+        &db,
+        &["add", "Original text", "--tag", "old", "--session", "s1"],
+    );
+    assert!(output.status.success());
+    let id = stdout(&output).trim().to_string();
+
+    let output = cairn(
+        &db,
+        &[
+            "update",
+            &id,
+            "--content",
+            "Updated text",
+            "--kind",
+            "fact",
+            "--tag",
+            "new",
+            "--importance",
+            "5",
+            "--clear-session",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "update failed: {}",
+        stderr(&output)
+    );
+    let show = stdout(&cairn(&db, &["show", &id]));
+    assert!(show.contains("Updated text"));
+    assert!(show.contains("kind: fact"));
+    assert!(show.contains("importance: 5"));
+    assert!(show.contains("tags: new"));
+    assert!(show.contains("session_id: -"));
+    assert_eq!(
+        stdout(&cairn(&db, &["search", "Updated"])).lines().count(),
+        1
+    );
+    assert_eq!(
+        stdout(&cairn(&db, &["search", "Original"])).lines().count(),
+        0
+    );
+
+    let output = cairn(&db, &["update", &id, "--tag", "x", "--clear-tags"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot be used together"));
+
+    let output = cairn(&db, &["update", "999", "--content", "x"]);
+    assert!(!output.status.success());
+
+    let output = cairn(&db, &["redact", &id]);
+    assert!(
+        output.status.success(),
+        "redact failed: {}",
+        stderr(&output)
+    );
+    let show = stdout(&cairn(&db, &["show", &id]));
+    assert!(show.contains("[redacted]"));
+    assert!(show.contains("tags: -"));
+    assert!(show.contains("session_id: -"));
+    assert_eq!(
+        stdout(&cairn(&db, &["search", "Updated"])).lines().count(),
+        0
+    );
+
+    let output = cairn(&db, &["redact", &id, "--text", "Removed"]);
+    assert!(output.status.success());
+    assert!(stdout(&cairn(&db, &["show", &id])).contains("Removed"));
+}
+
+#[test]
+fn parses_update_and_redact() {
+    let cli = parse(&["cairn", "--db", "m.db", "update", "5", "--content", "new"]);
+    assert!(matches!(cli.command, Command::Update(_)));
+    let cli = parse(&["cairn", "--db", "m.db", "redact", "5", "--text", "gone"]);
+    assert!(matches!(cli.command, Command::Redact { id: 5, .. }));
+}

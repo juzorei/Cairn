@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::mcp::McpServer;
 use crate::model::{MemoryKind, NewMemory, SearchHit};
-use crate::store::Store;
+use crate::store::{Store, UpdateMemory};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +54,19 @@ pub enum Command {
         /// Memory id.
         #[arg(value_name = "ID", value_parser = parse_positive_id)]
         id: i64,
+    },
+
+    /// Update fields of an active memory.
+    Update(UpdateArgs),
+
+    /// Replace a memory's content and clear tags/session id.
+    Redact {
+        /// Memory id.
+        #[arg(value_name = "ID", value_parser = parse_positive_id)]
+        id: i64,
+        /// Replacement text (default: [redacted]).
+        #[arg(long, value_name = "TEXT")]
+        text: Option<String>,
     },
 
     /// Export all active memories.
@@ -118,6 +131,41 @@ pub struct ListArgs {
     /// Restrict results to one category.
     #[arg(long, value_enum, value_name = "KIND")]
     pub kind: Option<MemoryKind>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct UpdateArgs {
+    /// Memory id.
+    #[arg(value_name = "ID", value_parser = parse_positive_id)]
+    pub id: i64,
+
+    /// New content.
+    #[arg(long, value_name = "TEXT")]
+    pub content: Option<String>,
+
+    /// New category.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: Option<MemoryKind>,
+
+    /// Replace tags with these values (repeatable).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+
+    /// Remove all tags.
+    #[arg(long)]
+    pub clear_tags: bool,
+
+    /// New importance from 1 to 5.
+    #[arg(long, value_name = "N", value_parser = parse_importance)]
+    pub importance: Option<u8>,
+
+    /// Set the session identifier.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+
+    /// Clear the session identifier.
+    #[arg(long)]
+    pub clear_session: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -204,6 +252,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::List(args) => cmd_list(&store, args),
         Command::Show { id } => cmd_show(&store, id),
         Command::Forget { id } => cmd_forget(&store, id),
+        Command::Update(args) => cmd_update(&store, args),
+        Command::Redact { id, text } => cmd_redact(&store, id, text),
         Command::Export(args) => cmd_export(&store, args),
         Command::Import(args) => cmd_import(&store, args),
         Command::Mcp => cmd_mcp(store, &db),
@@ -290,6 +340,55 @@ fn cmd_forget(store: &Store, id: i64) -> Result<()> {
     } else {
         bail!("memory #{id} was not found or has already been forgotten");
     }
+}
+
+fn cmd_update(store: &Store, args: UpdateArgs) -> Result<()> {
+    if args.session.is_some() && args.clear_session {
+        bail!("--session and --clear-session cannot be used together");
+    }
+    if !args.tags.is_empty() && args.clear_tags {
+        bail!("--tag and --clear-tags cannot be used together");
+    }
+    let tags = if args.clear_tags {
+        Some(Vec::new())
+    } else if !args.tags.is_empty() {
+        Some(args.tags)
+    } else {
+        None
+    };
+    let session_id = if args.clear_session {
+        Some(None)
+    } else {
+        args.session.map(Some)
+    };
+    let updated = store
+        .update(
+            args.id,
+            UpdateMemory {
+                content: args.content,
+                kind: args.kind,
+                tags,
+                importance: args.importance,
+                session_id,
+            },
+        )
+        .context("failed to update memory")?;
+    if updated.is_none() {
+        bail!("memory #{} was not found or has been forgotten", args.id);
+    }
+    println!("Updated memory #{}.", args.id);
+    Ok(())
+}
+
+fn cmd_redact(store: &Store, id: i64, text: Option<String>) -> Result<()> {
+    if !store
+        .redact(id, text.as_deref())
+        .context("failed to redact memory")?
+    {
+        bail!("memory #{id} was not found or has been forgotten");
+    }
+    println!("Redacted memory #{id}.");
+    Ok(())
 }
 
 fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {

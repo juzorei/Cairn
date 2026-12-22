@@ -80,6 +80,17 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+/// Partial update for an existing active memory.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateMemory {
+    pub content: Option<String>,
+    pub kind: Option<MemoryKind>,
+    pub tags: Option<Vec<String>>,
+    pub importance: Option<u8>,
+    /// `None` leaves the session id unchanged; `Some(None)` clears it.
+    pub session_id: Option<Option<String>>,
+}
+
 /// A handle to a Cairn SQLite database. Cheap to use from one process; each
 /// method runs a short self-contained query or write.
 pub struct Store {
@@ -209,6 +220,58 @@ impl Store {
     /// Look up an active memory by id. Soft-deleted records are treated as absent.
     pub fn show(&self, id: i64) -> Result<Option<Memory>, StoreError> {
         self.fetch_by_id(id, true)
+    }
+
+    /// Apply a partial update to an active memory. Returns `None` when the
+    /// memory does not exist or is already forgotten.
+    pub fn update(&self, id: i64, changes: UpdateMemory) -> Result<Option<Memory>, StoreError> {
+        let Some(current) = self.show(id)? else {
+            return Ok(None);
+        };
+        let merged = NewMemory {
+            content: changes.content.unwrap_or(current.content),
+            kind: changes.kind.unwrap_or(current.kind),
+            tags: changes.tags.unwrap_or(current.tags),
+            importance: changes.importance.unwrap_or(current.importance),
+            session_id: match changes.session_id {
+                Some(value) => value,
+                None => current.session_id,
+            },
+        }
+        .normalized()?;
+        let tags_json = serde_json::to_string(&merged.tags)?;
+        self.conn.execute(
+            "UPDATE memories
+             SET content = ?1, kind = ?2, tags = ?3, importance = ?4,
+                 session_id = ?5, updated_at = ?6
+             WHERE id = ?7 AND deleted_at IS NULL",
+            params![
+                merged.content,
+                merged.kind.as_str(),
+                tags_json,
+                i64::from(merged.importance),
+                merged.session_id,
+                now_utc(),
+                id,
+            ],
+        )?;
+        self.fetch_by_id(id, true)
+    }
+
+    /// Replace a memory's content, clear its tags and session id, and mark it
+    /// updated. Returns `false` if the memory is missing or already forgotten.
+    pub fn redact(&self, id: i64, replacement: Option<&str>) -> Result<bool, StoreError> {
+        let text = replacement
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("[redacted]");
+        let changed = self.conn.execute(
+            "UPDATE memories
+             SET content = ?1, tags = '[]', session_id = NULL, updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            params![text, now_utc(), id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Soft-delete a memory. Returns `false` if it does not exist or is already deleted.

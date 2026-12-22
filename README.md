@@ -18,7 +18,7 @@ Local long-term memory engine for AI agents: one SQLite file, deterministic FTS5
 - SQLite storage with soft delete and tags.
 - FTS5 full-text search with BM25 ranking and deterministic LIKE fallback.
 - Kinds: `note`, `fact`, `event`, `preference`; importance 1–5; optional session id.
-- CLI: `add`, `search`, `list`, `show`, `forget`, `export`, `mcp`.
+- CLI: `add`, `search`, `list`, `show`, `forget`, `update`, `redact`, `export`, `import`, `mcp`.
 - MCP tools: `cairn_remember`, `cairn_recall`, `cairn_list`, `cairn_forget`.
 - JSON / JSONL export and import of active memories.
 
@@ -42,6 +42,8 @@ cairn --db PATH search "query" [--limit 10] [--kind KIND]
 cairn --db PATH list [--limit 50] [--kind KIND]
 cairn --db PATH show <id>
 cairn --db PATH forget <id>
+cairn --db PATH update <id> [OPTIONS]
+cairn --db PATH redact <id> [--text TEXT]
 cairn --db PATH export [--format json|jsonl]
 cairn --db PATH import FILE [--format auto|json|jsonl]
 cairn --db PATH mcp

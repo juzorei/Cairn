@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cairn contributors.
+// Copyright (C) 2026 juzorei.
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Core data types shared by the storage layer, the CLI, and the MCP server.

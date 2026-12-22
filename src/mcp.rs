@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cairn contributors.
+// Copyright (C) 2026 juzorei.
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Minimal MCP server over newline-delimited JSON-RPC 2.0 on stdio.

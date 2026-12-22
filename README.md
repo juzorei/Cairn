@@ -20,7 +20,7 @@ Local long-term memory engine for AI agents: one SQLite file, deterministic FTS5
 - Kinds: `note`, `fact`, `event`, `preference`; importance 1–5; optional session id.
 - CLI: `add`, `search`, `list`, `show`, `forget`, `export`, `mcp`.
 - MCP tools: `cairn_remember`, `cairn_recall`, `cairn_list`, `cairn_forget`.
-- JSON / JSONL export of active memories.
+- JSON / JSONL export and import of active memories.
 
 ## Quick start
 
@@ -43,6 +43,7 @@ cairn --db PATH list [--limit 50] [--kind KIND]
 cairn --db PATH show <id>
 cairn --db PATH forget <id>
 cairn --db PATH export [--format json|jsonl]
+cairn --db PATH import FILE [--format auto|json|jsonl]
 cairn --db PATH mcp
 ```
 

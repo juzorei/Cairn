@@ -1,35 +1,54 @@
 # Cairn
 
+[![CI](https://github.com/juzorei/Cairn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juzorei/Cairn/actions/workflows/ci.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
+
 Local long-term memory engine for AI agents: one SQLite file, deterministic FTS5 search with LIKE fallback, a CLI and an MCP stdio server. No vector database, embeddings, network or LLM calls.
 
-## Build
+## Why Cairn
+
+- One portable SQLite file you can back up or sync yourself.
+- Deterministic search: no embedding model, API key or external service.
+- Built for agent workflows: MCP stdio server plus a scriptable CLI.
+- Fast, testable and dependency-light.
+
+## Features
+
+- SQLite storage with soft delete and tags.
+- FTS5 full-text search with BM25 ranking and deterministic LIKE fallback.
+- Kinds: `note`, `fact`, `event`, `preference`; importance 1–5; optional session id.
+- CLI: `add`, `search`, `list`, `show`, `forget`, `export`, `mcp`.
+- MCP tools: `cairn_remember`, `cairn_recall`, `cairn_list`, `cairn_forget`.
+- JSON / JSONL export of active memories.
+
+## Quick start
 
 ```bash
+git clone https://github.com/juzorei/Cairn.git
+cd Cairn
 cargo build --release
+
+cairn --db data/cairn.db add "The API uses OAuth2 device flow" --kind fact --tag api
+cairn --db data/cairn.db search "OAuth2" --limit 5
+cairn --db data/cairn.db list --limit 10
 ```
 
 ## CLI
 
-```bash
-cairn --db data/cairn.db add "text" [--kind note|fact|event|preference] [--tag TAG] [--importance 1-5] [--session ID]
-cairn --db data/cairn.db search "query" [--limit 10] [--kind KIND]
-cairn --db data/cairn.db list [--limit 50] [--kind KIND]
-cairn --db data/cairn.db show <id>
-cairn --db data/cairn.db forget <id>
-cairn --db data/cairn.db export [--format json|jsonl]
-cairn --db data/cairn.db mcp
+```text
+cairn --db PATH add "text" [--kind note|fact|event|preference] [--tag TAG]... [--importance 1-5] [--session ID]
+cairn --db PATH search "query" [--limit 10] [--kind KIND]
+cairn --db PATH list [--limit 50] [--kind KIND]
+cairn --db PATH show <id>
+cairn --db PATH forget <id>
+cairn --db PATH export [--format json|jsonl]
+cairn --db PATH mcp
 ```
 
 ## MCP server
 
-`cairn --db PATH mcp` runs a newline-delimited JSON-RPC 2.0 server on stdio with tools:
-
-- `cairn_remember`
-- `cairn_recall`
-- `cairn_list`
-- `cairn_forget`
-
-Example client configuration:
+`cairn --db PATH mcp` runs a newline-delimited JSON-RPC 2.0 server on stdio.
 
 ```json
 {
@@ -42,11 +61,26 @@ Example client configuration:
 }
 ```
 
+## Data model
+
+- `memories` — active and soft-deleted records, tags JSON, importance, session id, timestamps.
+- `memories_fts` — FTS5 index synchronized by triggers.
+- Search excludes soft-deleted rows; an empty query returns recent memories.
+
 ## Limitations
 
-- No embeddings or LLM-based extraction.
-- No multi-device sync or multi-hop retrieval.
+- No embeddings or LLM-based fact extraction.
+- No multi-device sync or multi-hop retrieval yet.
+- SQLite single-writer model.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
 
 ## License
 
-AGPL-3.0-only. See `LICENSE`.
+AGPL-3.0-only. See [`LICENSE`](LICENSE).

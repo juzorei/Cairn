@@ -451,3 +451,99 @@ fn cli_mcp_stdio_end_to_end() {
     assert!(output.status.success(), "add failed: {}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "2");
 }
+
+#[test]
+fn imports_json_and_jsonl_exports() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let target_json = dir.path().join("target-json.db");
+    let target_jsonl = dir.path().join("target-jsonl.db");
+
+    for args in [
+        vec![
+            "add",
+            "First memory",
+            "--kind",
+            "fact",
+            "--tag",
+            "api",
+            "--importance",
+            "5",
+        ],
+        vec!["add", "Second memory", "--session", "s1"],
+    ] {
+        let output = cairn(&source, &args);
+        assert!(output.status.success(), "add failed: {}", stderr(&output));
+    }
+
+    let output = cairn(&source, &["export"]);
+    assert!(output.status.success());
+    let json_path = dir.path().join("export.json");
+    std::fs::write(&json_path, stdout(&output)).unwrap();
+    let output = cairn(&target_json, &["import", json_path.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("Imported 2 memories."));
+    let list = cairn(&target_json, &["list"]);
+    let text = stdout(&list);
+    assert!(text.contains("First memory"));
+    assert!(text.contains("Second memory"));
+
+    let output = cairn(&source, &["export", "--format", "jsonl"]);
+    assert!(output.status.success());
+    let jsonl_path = dir.path().join("export.jsonl");
+    std::fs::write(&jsonl_path, stdout(&output)).unwrap();
+    let output = cairn(&target_jsonl, &["import", jsonl_path.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&cairn(&target_jsonl, &["list"])).lines().count(), 2);
+}
+
+#[test]
+fn import_rejects_invalid_json_and_empty_files() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let bad = dir.path().join("bad.jsonl");
+    std::fs::write(&bad, "{\"content\":\"ok\"}\nnot-json\n").unwrap();
+    let output = cairn(&db, &["import", bad.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("failed to parse JSONL line 2"));
+
+    let empty = dir.path().join("empty.json");
+    std::fs::write(&empty, "   \n").unwrap();
+    let output = cairn(&db, &["import", empty.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("empty"));
+
+    let output = cairn(&db, &["add", "kept"]);
+    assert!(output.status.success());
+    let output = cairn(&db, &["import", bad.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert_eq!(stdout(&cairn(&db, &["list"])).lines().count(), 1);
+}
+
+#[test]
+fn parses_import_command() {
+    let cli = parse(&[
+        "cairn",
+        "--db",
+        "m.db",
+        "import",
+        "memories.jsonl",
+        "--format",
+        "jsonl",
+    ]);
+    match cli.command {
+        Command::Import(args) => {
+            assert_eq!(args.file, PathBuf::from("memories.jsonl"));
+            assert_eq!(args.format, cairn::cli::ImportFormat::Jsonl);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}

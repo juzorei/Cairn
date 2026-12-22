@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 
 use crate::mcp::McpServer;
 use crate::model::{MemoryKind, NewMemory, SearchHit};
@@ -57,6 +58,9 @@ pub enum Command {
 
     /// Export all active memories.
     Export(ExportArgs),
+
+    /// Import memories from JSON or JSONL.
+    Import(ImportArgs),
 
     /// Run the MCP server over stdio (newline-delimited JSON-RPC 2.0).
     Mcp,
@@ -129,6 +133,41 @@ pub enum ExportFormat {
     Jsonl,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct ImportArgs {
+    /// Path to a JSON array or JSONL file.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Input format; auto detects JSON array vs JSONL.
+    #[arg(long, value_enum, default_value = "auto", value_name = "FORMAT")]
+    pub format: ImportFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImportFormat {
+    Auto,
+    Json,
+    Jsonl,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportRecord {
+    content: String,
+    #[serde(default)]
+    kind: MemoryKind,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_importance")]
+    importance: u8,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn default_importance() -> u8 {
+    3
+}
+
 fn parse_importance(value: &str) -> std::result::Result<u8, String> {
     let parsed: u8 = value
         .parse()
@@ -166,6 +205,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Show { id } => cmd_show(&store, id),
         Command::Forget { id } => cmd_forget(&store, id),
         Command::Export(args) => cmd_export(&store, args),
+        Command::Import(args) => cmd_import(&store, args),
         Command::Mcp => cmd_mcp(store, &db),
     }
 }
@@ -269,6 +309,61 @@ fn cmd_export(store: &Store, args: ExportArgs) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn cmd_import(store: &Store, args: ImportArgs) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.file)
+        .with_context(|| format!("failed to read {}", args.file.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("import file is empty");
+    }
+    let format = match args.format {
+        ImportFormat::Auto => {
+            if trimmed.starts_with('[') {
+                ImportFormat::Json
+            } else {
+                ImportFormat::Jsonl
+            }
+        }
+        other => other,
+    };
+    let records: Vec<ImportRecord> = match format {
+        ImportFormat::Json => {
+            serde_json::from_str(trimmed).context("failed to parse JSON array")?
+        }
+        ImportFormat::Jsonl | ImportFormat::Auto => {
+            let mut records = Vec::new();
+            for (index, line) in raw.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let record: ImportRecord = serde_json::from_str(line)
+                    .with_context(|| format!("failed to parse JSONL line {}", index + 1))?;
+                records.push(record);
+            }
+            records
+        }
+    };
+    if records.is_empty() {
+        bail!("import file contains no memories");
+    }
+    let mut imported = 0usize;
+    for record in records {
+        store
+            .add(NewMemory {
+                content: record.content,
+                kind: record.kind,
+                tags: record.tags,
+                importance: record.importance,
+                session_id: record.session_id,
+            })
+            .context("failed to import memory")?;
+        imported += 1;
+    }
+    println!("Imported {imported} memories.");
     Ok(())
 }
 

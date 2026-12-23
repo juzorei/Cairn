@@ -22,12 +22,21 @@ Local long-term memory engine for AI agents: one SQLite file, deterministic FTS5
 - MCP tools: `cairn_remember`, `cairn_recall`, `cairn_list`, `cairn_forget`.
 - JSON / JSONL export and import of active memories.
 
-## Quick start
+## Installation
+
+Prebuilt archives are attached to [GitHub Releases](https://github.com/juzorei/Cairn/releases) for Linux (`x86_64-unknown-linux-gnu`, `.tar.gz`) and Windows (`x86_64-pc-windows-msvc`, `.zip`), together with a `cairn-vX.Y.Z-SHA256SUMS.txt` checksum file. Extract the archive and place `cairn` (or `cairn.exe`) on your `PATH`.
+
+To build from source with a stable Rust toolchain:
 
 ```bash
 git clone https://github.com/juzorei/Cairn.git
 cd Cairn
-cargo build --release
+cargo build --release --locked
+```
+
+## Quick start
+
+```bash
 
 cairn --db data/cairn.db add "The API uses OAuth2 device flow" --kind fact --tag api
 cairn --db data/cairn.db search "OAuth2" --limit 5
@@ -80,8 +89,8 @@ cairn --db PATH mcp
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
 ```
 
 ## License

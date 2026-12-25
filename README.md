@@ -58,6 +58,10 @@ cairn --db PATH import FILE [--format auto|json|jsonl]
 cairn --db PATH mcp
 ```
 
+`import` commits the entire JSON array or JSONL file in one transaction. If any record is invalid (for example, `importance` is outside 1–5) or a write fails, no records from that file are saved.
+
+`update` reads and writes a memory under the same SQLite writer lock. A metadata-only edit cannot restore content, tags or a session ID cleared by a concurrent `redact`.
+
 ## MCP server
 
 `cairn --db PATH mcp` runs a newline-delimited JSON-RPC 2.0 server on stdio.
@@ -78,6 +82,8 @@ cairn --db PATH mcp
 - `memories` — active and soft-deleted records, tags JSON, importance, session id, timestamps.
 - `memories_fts` — FTS5 index synchronized by triggers.
 - Search excludes soft-deleted rows; an empty query returns recent memories.
+- Full-text search checks `C++` and `C#` literally in content or tags before applying `--limit`, so plain `C` results cannot crowd out the requested language.
+- The Unicode substring fallback scans active rows and retains only the requested number of best matches. Each content match contributes 1, each tag match 0.5, and importance adds `0.01 × importance`. Ties favor newer creation times, then higher IDs.
 
 ## Limitations
 

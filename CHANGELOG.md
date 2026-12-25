@@ -3,6 +3,16 @@
 All notable changes to Cairn are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- Import JSON and JSONL files in one transaction. A failed record no longer leaves earlier memories or search entries behind.
+- Prevent concurrent metadata edits from restoring content, tags or session IDs cleared by `redact`.
+- Distinguish `C++` and `C#` from plain `C` in content and tags before applying the full-text result limit.
+
+### Changed
+- Stream substring fallback candidates and keep only the top matches, preserving scores and newest-first tie breaks.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added

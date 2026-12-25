@@ -3,6 +3,8 @@
 
 //! SQLite-backed storage with FTS5/BM25 search and a deterministic LIKE fallback.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,6 +150,30 @@ impl Store {
 
     /// Persist a new memory and return the stored record.
     pub fn add(&self, input: NewMemory) -> Result<Memory, StoreError> {
+        let id = self.insert(input)?;
+        self.fetch_by_id(id, false)?.ok_or_else(|| {
+            StoreError::Corrupt(format!(
+                "memory {id} disappeared immediately after being inserted"
+            ))
+        })
+    }
+
+    /// Insert an entire batch, rolling back all memories and FTS changes on error.
+    pub fn add_batch(
+        &self,
+        inputs: impl IntoIterator<Item = NewMemory>,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0;
+        for input in inputs {
+            self.insert(input)?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    fn insert(&self, input: NewMemory) -> Result<i64, StoreError> {
         let input = input.normalized()?;
         let tags_json = serde_json::to_string(&input.tags)?;
         let now = now_utc();
@@ -166,12 +192,7 @@ impl Store {
             ],
         )?;
 
-        let id = self.conn.last_insert_rowid();
-        self.fetch_by_id(id, false)?.ok_or_else(|| {
-            StoreError::Corrupt(format!(
-                "memory {id} disappeared immediately after being inserted"
-            ))
-        })
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Search active memories.
@@ -203,7 +224,7 @@ impl Store {
         if self.fts_enabled {
             if let Some(fts_query) = build_fts_query(trimmed) {
                 // Any FTS-level failure (for example an index problem) degrades to LIKE.
-                if let Ok(hits) = self.search_fts(&fts_query, limit, kind) {
+                if let Ok(hits) = self.search_fts(trimmed, &fts_query, limit, kind) {
                     return Ok(hits);
                 }
             }
@@ -214,7 +235,12 @@ impl Store {
 
     /// Return the most recent active memories, newest first.
     pub fn list(&self, limit: usize, kind: Option<MemoryKind>) -> Result<Vec<Memory>, StoreError> {
-        self.query_active(kind, Some(limit))
+        let (mut sql, mut values) = active_query(kind);
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        values.push(Value::Integer(sql_limit(limit)));
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), parse_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Look up an active memory by id. Soft-deleted records are treated as absent.
@@ -225,6 +251,12 @@ impl Store {
     /// Apply a partial update to an active memory. Returns `None` when the
     /// memory does not exist or is already forgotten.
     pub fn update(&self, id: i64, changes: UpdateMemory) -> Result<Option<Memory>, StoreError> {
+        // Lock before reading so a waiting metadata edit cannot restore a
+        // pre-redaction snapshot after another connection commits.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let Some(current) = self.show(id)? else {
             return Ok(None);
         };
@@ -255,7 +287,9 @@ impl Store {
                 id,
             ],
         )?;
-        self.fetch_by_id(id, true)
+        let updated = self.fetch_by_id(id, true)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Replace a memory's content, clear its tags and session id, and mark it
@@ -311,75 +345,41 @@ impl Store {
         Ok(memory)
     }
 
-    /// Active memories ordered newest first, optionally filtered by kind and limited.
-    /// A `None` limit returns every matching row (used by the LIKE fallback).
-    fn query_active(
-        &self,
-        kind: Option<MemoryKind>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Memory>, StoreError> {
-        let mut sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE deleted_at IS NULL");
-        let mut values: Vec<Value> = Vec::new();
-
-        if let Some(kind) = kind {
-            sql.push_str(" AND kind = ?");
-            values.push(Value::Text(kind.as_str().to_owned()));
-        }
-
-        sql.push_str(" ORDER BY created_at DESC, id DESC");
-
-        if let Some(limit) = limit {
-            sql.push_str(" LIMIT ?");
-            values.push(Value::Integer(sql_limit(limit)));
-        }
-
-        let mut statement = self.conn.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(values.iter()), parse_memory)?;
-        let memories = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(memories)
-    }
-
     fn search_fts(
         &self,
+        query: &str,
         fts_query: &str,
         limit: usize,
         kind: Option<MemoryKind>,
     ) -> Result<Vec<SearchHit>, StoreError> {
-        let limit = sql_limit(limit);
-
-        // bm25() is negative and more negative means a better match; negating it
-        // yields a positive "higher is better" score for callers.
-        let (sql, values): (String, Vec<Value>) = match kind {
-            Some(kind) => (
-                format!(
-                    "SELECT {MEMORY_COLUMNS_QUALIFIED}, -bm25(memories_fts, 1.0, 0.25) AS score
-                     FROM memories_fts
-                     JOIN memories AS m ON m.id = memories_fts.rowid
-                     WHERE memories_fts MATCH ?1
-                       AND m.deleted_at IS NULL
-                       AND m.kind = ?2
-                     ORDER BY score DESC, m.created_at DESC, m.id DESC
-                     LIMIT ?3"
-                ),
-                vec![
-                    Value::Text(fts_query.to_owned()),
-                    Value::Text(kind.as_str().to_owned()),
-                    Value::Integer(limit),
-                ],
-            ),
-            None => (
-                format!(
-                    "SELECT {MEMORY_COLUMNS_QUALIFIED}, -bm25(memories_fts, 1.0, 0.25) AS score
-                     FROM memories_fts
-                     JOIN memories AS m ON m.id = memories_fts.rowid
-                     WHERE memories_fts MATCH ?1
-                       AND m.deleted_at IS NULL
-                     ORDER BY score DESC, m.created_at DESC, m.id DESC
-                     LIMIT ?2"
-                ),
-                vec![Value::Text(fts_query.to_owned()), Value::Integer(limit)],
-            ),
-        };
+        // Negate BM25 so a higher score is a better match.
+        let mut sql = format!(
+            "SELECT {MEMORY_COLUMNS_QUALIFIED}, -bm25(memories_fts, 1.0, 0.25) AS score
+             FROM memories_fts
+             JOIN memories AS m ON m.id = memories_fts.rowid
+             WHERE memories_fts MATCH ? AND m.deleted_at IS NULL"
+        );
+        let mut values = vec![Value::Text(fts_query.to_owned())];
+        if let Some(kind) = kind {
+            sql.push_str(" AND m.kind = ?");
+            values.push(Value::Text(kind.as_str().to_owned()));
+        }
+        // unicode61 reduces both names to "c". Verify the literal in content
+        // or tags before LIMIT, without losing BM25 ranking or other terms.
+        for symbol in ["c++", "c#"] {
+            if query
+                .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '+' | '#'))
+                .any(|term| term.eq_ignore_ascii_case(symbol))
+            {
+                sql.push_str(
+                    " AND (instr(lower(m.content), ?) > 0 OR instr(lower(m.tags), ?) > 0)",
+                );
+                values.push(Value::Text(symbol.to_owned()));
+                values.push(Value::Text(symbol.to_owned()));
+            }
+        }
+        sql.push_str(" ORDER BY score DESC, m.created_at DESC, m.id DESC LIMIT ?");
+        values.push(Value::Integer(sql_limit(limit)));
 
         let mut statement = self.conn.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values.iter()), |row| {
@@ -391,9 +391,7 @@ impl Store {
         Ok(hits)
     }
 
-    /// Deterministic Unicode-aware substring fallback. Candidates retain the
-    /// newest-first order from `query_active`; the stable sort by score keeps that
-    /// order for ties.
+    /// Stream unsorted rows and retain only the best `limit` matches.
     fn search_like(
         &self,
         query: &str,
@@ -401,9 +399,12 @@ impl Store {
         kind: Option<MemoryKind>,
     ) -> Result<Vec<SearchHit>, StoreError> {
         let needle = query.to_lowercase();
-        let mut hits = Vec::new();
-
-        for memory in self.query_active(kind, None)? {
+        let mut hits = BinaryHeap::new();
+        let (sql, values) = active_query(kind);
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), parse_memory)?;
+        for row in rows {
+            let memory = row?;
             let content_matches = count_matches(&memory.content, &needle);
             let tag_matches: usize = memory
                 .tags
@@ -418,14 +419,60 @@ impl Store {
             let score = content_matches as f64
                 + tag_matches as f64 * 0.5
                 + f64::from(memory.importance) * 0.01;
-            hits.push(SearchHit { memory, score });
+            let candidate = RankedHit(SearchHit { memory, score });
+            if hits.len() < limit {
+                hits.push(candidate);
+            } else if let Some(mut worst) = hits.peek_mut() {
+                if candidate < *worst {
+                    *worst = candidate;
+                }
+            }
         }
 
-        hits.sort_by(|left, right| right.score.total_cmp(&left.score));
-        hits.truncate(limit);
-        Ok(hits)
+        Ok(hits
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| hit.0)
+            .collect())
     }
 }
+
+fn active_query(kind: Option<MemoryKind>) -> (String, Vec<Value>) {
+    let mut sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE deleted_at IS NULL");
+    let mut values = Vec::new();
+    if let Some(kind) = kind {
+        sql.push_str(" AND kind = ?");
+        values.push(Value::Text(kind.as_str().to_owned()));
+    }
+    (sql, values)
+}
+
+// Best first in sorted order, so the max-heap exposes the worst retained hit.
+struct RankedHit(SearchHit);
+
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (&self.0, &other.0);
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.memory.created_at.cmp(&a.memory.created_at))
+            .then_with(|| b.memory.id.cmp(&a.memory.id))
+    }
+}
+
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RankedHit {}
 
 fn init_fts(conn: &Connection) -> Result<bool, StoreError> {
     match conn.execute_batch(FTS_SCHEMA_SQL) {
@@ -599,6 +646,129 @@ mod tests {
             .search("rus", 10, Some(MemoryKind::Fact))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn update_waiting_for_another_writer_preserves_redaction() {
+        // The writer commits precisely when the other connection first tries to write.
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Store>> = const { std::cell::RefCell::new(None) };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let writer = Store::open(&path).unwrap();
+        let old = store
+            .add(
+                NewMemory::new("original")
+                    .with_tags(["private"])
+                    .with_session("session"),
+            )
+            .unwrap();
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(writer.redact(old.id, None).unwrap());
+        WRITER.replace(Some(writer));
+        store
+            .conn
+            .busy_handler(Some(|_| {
+                WRITER
+                    .take()
+                    .is_some_and(|writer| writer.conn.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+        let updated = store
+            .update(
+                old.id,
+                UpdateMemory {
+                    importance: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.content, "[redacted]");
+        assert!(updated.tags.is_empty());
+        assert_eq!(updated.session_id, None);
+        assert_eq!(updated.importance, 5);
+        assert!(store.search("private", 1, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn symbol_terms_filter_content_and_tags_before_fts_limit() {
+        let store = Store::open_in_memory().unwrap();
+        let cpp = store
+            .add(NewMemory::new("A C++ language reference"))
+            .unwrap();
+        let sharp = store
+            .add(NewMemory::new("language guide").with_tags(["c#"]))
+            .unwrap();
+        for _ in 0..8 {
+            store.add(NewMemory::new("C C C language")).unwrap();
+        }
+        for (query, expected) in [
+            ("C++", cpp.id),
+            ("C#", sharp.id),
+            ("language c#", sharp.id),
+            ("language c++", cpp.id),
+        ] {
+            let hits = store.search(query, 1, Some(MemoryKind::Note)).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.memory.id).collect::<Vec<_>>(),
+                [expected],
+                "{query}"
+            );
+            assert_eq!(store.search(query, 20, None).unwrap().len(), 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn punctuation_does_not_erase_symbol_terms_before_limit() {
+        let store = Store::open_in_memory().unwrap();
+        for language in ["C++", "C#", "C"] {
+            store
+                .add(NewMemory::new(language).with_tags(["Rust"]))
+                .unwrap();
+        }
+        for (query, expected) in [
+            ("C++, Rust", "C++"),
+            ("Rust «c#»!", "C#"),
+            ("[C++].", "C++"),
+        ] {
+            let hits = store.search(query, 1, None).unwrap();
+            assert_eq!(hits[0].memory.content, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn fallback_retains_only_top_k_with_score_and_recency_ties() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.fts_enabled = false;
+        let best = store
+            .add(NewMemory::new("Я я").with_tags(["Я"]).with_importance(5))
+            .unwrap();
+        for _ in 0..64 {
+            store.add(NewMemory::new("я")).unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE memories SET created_at='2001-01-01'", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE memories SET created_at='2002-01-01' WHERE id=2", [])
+            .unwrap();
+        let hits = store.search("Я", 3, Some(MemoryKind::Note)).unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|h| (h.memory.id, h.score))
+                .collect::<Vec<_>>(),
+            [(best.id, 2.55), (2, 1.03), (65, 1.03)]
+        );
+        assert!(
+            hits.capacity() < 16,
+            "retained a full result buffer for three hits"
+        );
+        assert_eq!(store.search("Я", usize::MAX, None).unwrap().len(), 65);
     }
 
     #[test]

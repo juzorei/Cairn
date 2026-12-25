@@ -505,6 +505,40 @@ fn imports_json_and_jsonl_exports() {
     assert_eq!(stdout(&cairn(&target_jsonl, &["list"])).lines().count(), 2);
 }
 
+fn assert_import_rollback(input: &str, format: &str) {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let file = dir.path().join(format!("bad.{format}"));
+    std::fs::write(&file, input).unwrap();
+    assert!(cairn(&db, &["add", "existing"]).status.success());
+    let before = stdout(&cairn(&db, &["export"]));
+    let output = cairn(&db, &["import", file.to_str().unwrap(), "--format", format]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("importance"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&cairn(&db, &["export"])), before);
+}
+
+#[test]
+fn import_rolls_back_json_on_invalid_second_importance() {
+    assert_import_rollback(
+        r#"[{"content":"first"},{"content":"second","importance":0}]"#,
+        "json",
+    );
+}
+
+#[test]
+fn import_rolls_back_jsonl_on_invalid_second_importance() {
+    assert_import_rollback(
+        r#"{"content":"first"}
+{"content":"second","importance":6}"#,
+        "jsonl",
+    );
+}
+
 #[test]
 fn import_rejects_invalid_json_and_empty_files() {
     let dir = tempdir().unwrap();

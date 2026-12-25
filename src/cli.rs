@@ -449,19 +449,15 @@ fn cmd_import(store: &Store, args: ImportArgs) -> Result<()> {
     if records.is_empty() {
         bail!("import file contains no memories");
     }
-    let mut imported = 0usize;
-    for record in records {
-        store
-            .add(NewMemory {
-                content: record.content,
-                kind: record.kind,
-                tags: record.tags,
-                importance: record.importance,
-                session_id: record.session_id,
-            })
-            .context("failed to import memory")?;
-        imported += 1;
-    }
+    let imported = store
+        .add_batch(records.into_iter().map(|record| NewMemory {
+            content: record.content,
+            kind: record.kind,
+            tags: record.tags,
+            importance: record.importance,
+            session_id: record.session_id,
+        }))
+        .context("failed to import memories")?;
     println!("Imported {imported} memories.");
     Ok(())
 }
